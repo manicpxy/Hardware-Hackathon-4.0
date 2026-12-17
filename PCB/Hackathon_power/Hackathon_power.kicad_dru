@@ -1,0 +1,6 @@
+
+(version 1)
+
+(rule "LionCircuits via to track"
+  (constraint clearance (min 0.305mm))
+  (condition "(A.Type == 'Via' && B.Type == 'Track') || (A.Type == 'Track' && B.Type == 'Via')"))
