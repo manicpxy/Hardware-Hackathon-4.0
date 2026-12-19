@@ -50,7 +50,7 @@ details{background:var(--panel);border:1px solid var(--line);border-radius:12px;
  <div class="row"><label for="rs">Speed</label><input type="range" id="rs" min="5" max="120" step="5"><output id="os"></output></div>
  <div id="msg" role="status"></div>
  <hr>
- <div class="tbl"><table><thead><tr><th>Hdr</th><th>Servo</th><th class="n">Angle</th><th class="n">Pulse</th><th>Set °</th></tr></thead><tbody id="svt"></tbody></table></div>
+ <div class="tbl"><table><thead><tr><th>Hdr</th><th>Servo</th><th class="n">Angle</th><th class="n">Pulse</th><th>Set °</th><th>Power</th></tr></thead><tbody id="svt"></tbody></table></div>
  <p class="cap">IR <b id="ir">–</b> · limit <b id="lim">–</b></p>
 </section></div>
 
@@ -107,7 +107,7 @@ function draw(){const cv=$('top'),w=cv.clientWidth,h=cv.clientHeight,d=devicePix
  g.fillStyle=css('--dim');g.font='11px system-ui';for(const x of[-100,-50,50,100])g.fillText(x,X(x)+3,12);for(const y of[-100,-50,50])g.fillText(y,3,Y(y)-3)}
 $('top').onclick=e=>{if(!M)return;const r=$('top').getBoundingClientRect(),x=V.x0+(e.clientX-r.left-M.ox)/M.sc,y=V.y1-(e.clientY-r.top-M.oy)/M.sc;cmd(`XY ${x.toFixed(1)} ${y.toFixed(1)}`)};
 // ---- controls ----
-$('bOn').onclick=()=>{if(confirm('Is the arm in the home pose (cranks splayed 45°, gripper bar along the beam, rack mid-travel)? The servos snap to their set angles when powered.'))cmd('ON')};
+$('bOn').onclick=()=>{if(confirm('Is the arm in the home pose (cranks splayed 45°, gripper bar along the beam, rack mid-travel)? They power up one at a time, about 0.6 s apart. Limp (off) aborts.'))cmd('ON')};
 $('bOff').onclick=()=>cmd('OFF');$('bStop').onclick=()=>cmd('STOP');$('bHome').onclick=()=>cmd('HOME');$('bSq').onclick=()=>cmd('SQUARE 80 50');$('bCi').onclick=()=>cmd('CIRCLE 25');
 $('bGo').onclick=()=>cmd(`XY ${+$('tx').value} ${+$('ty').value}`);document.querySelectorAll('[data-j]').forEach(b=>b.onclick=()=>{const[a,c]=b.dataset.j.split(',').map(Number),s=+$('js').value;cmd(`JOG ${a*s} ${c*s}`)});
 $('zU').onclick=()=>cmd('DZ 1');$('zD').onclick=()=>cmd('DZ -1');
@@ -137,12 +137,12 @@ $('geo').onchange=async e=>{const k=e.target.dataset.g;if(k){await cmd(`GEO ${k}
 function buildPts(){$('pts').innerHTML=C.pts.map((p,i)=>`<div>${i+1}<br>${p?`${p[0]}, ${p[1]}`:'–'}<br><button data-t="${i+1}">Teach</button>${p?`<button data-g="${i+1}">Go</button>`:''}</div>`).join('')}
 $('pts').onclick=async e=>{const b=e.target;if(b.dataset.t){await cmd('TEACH '+b.dataset.t);loadCfg()}else if(b.dataset.g)cmd('GOTO '+b.dataset.g)};
 function render(){if(!S||!C)return;const on=S.att.every(Boolean),any=S.att.some(Boolean),mv=S.mode!==0;
- $('pills').innerHTML=`<span class="pill ${mv?'run':on?'on':'bad'}">${mv?'Moving':on?'Powered':any?'Partly on':'Limp'}</span><span class="pill">X ${S.x.toFixed(1)} Y ${S.y.toFixed(1)} Z ${S.z.toFixed(1)}</span>${S.ok?'':'<span class="pill bad">pose not valid</span>'}`;
+ $('pills').innerHTML=`<span class="pill ${S.st||mv?'run':on?'on':'bad'}">${S.st?'Powering up…':mv?'Moving':on?'Powered':any?'Partly on':'Limp'}</span><span class="pill">X ${S.x.toFixed(1)} Y ${S.y.toFixed(1)} Z ${S.z.toFixed(1)}</span>${S.ok?'':'<span class="pill bad">pose not valid</span>'}`;
  if(document.activeElement!==$('rz'))$('rz').value=S.z;$('oz').textContent=S.z.toFixed(1)+' mm';if(document.activeElement!==$('rh'))$('rh').value=S.psi;$('oh').textContent=S.psi.toFixed(0)+'°';
  if(document.activeElement!==$('rg'))$('rg').value=S.grip;$('og').textContent=S.grip.toFixed(0)+' mm';
- const tb=$('svt');if(tb.children.length!==5){tb.innerHTML=S.sv.map((_,i)=>`<tr><td>S${i+1}</td><td id="sr${i}"></td><td class="n" id="sa${i}"></td><td class="n" id="su${i}"></td><td><input type="number" id="si${i}" min="0" max="180" step="1" style="width:66px" aria-label="Set S${i+1} angle"></td></tr>`).join('');
-  S.sv.forEach((_,i)=>{$('si'+i).onchange=e=>cmd(`S ${i+1} ${e.target.value}`)})}
- S.sv.forEach((a,i)=>{$('sr'+i).innerHTML=`${ROLES[C.role[i]]} <span class="cap">${TY[C.type[i]]}${S.att[i]?(S.raw[i]>0?' · raw':''):' · limp'}</span>`;$('sa'+i).textContent=a.toFixed(1)+'°';$('su'+i).textContent=S.us[i]+' µs';const inp=$('si'+i);if(document.activeElement!==inp)inp.value=a.toFixed(0)});
+ const tb=$('svt');if(tb.children.length!==5){tb.innerHTML=S.sv.map((_,i)=>`<tr><td>S${i+1}</td><td id="sr${i}"></td><td class="n" id="sa${i}"></td><td class="n" id="su${i}"></td><td><input type="number" id="si${i}" min="0" max="180" step="1" style="width:66px" aria-label="Set S${i+1} angle"></td><td><button id="sp${i}" style="min-width:52px"></button></td></tr>`).join('');
+  S.sv.forEach((_,i)=>{$('si'+i).onchange=e=>cmd(`S ${i+1} ${e.target.value}`);$('sp'+i).onclick=()=>{if(S.att[i])cmd(`OFF ${i+1}`);else if(confirm(`Power S${i+1} (${ROLES[C.role[i]]}) at ${S.sv[i].toFixed(0)}°? It moves there at full speed, so check that joint is close to that angle.`))cmd(`ON ${i+1}`)}})}
+ S.sv.forEach((a,i)=>{$('sr'+i).innerHTML=`${ROLES[C.role[i]]} <span class="cap">${TY[C.type[i]]}${S.att[i]?(S.raw[i]>0?' · raw':''):' · limp'}</span>`;$('sa'+i).textContent=a.toFixed(1)+'°';$('su'+i).textContent=S.us[i]+' µs';const inp=$('si'+i);if(document.activeElement!==inp)inp.value=a.toFixed(0);const pb=$('sp'+i);pb.textContent=S.att[i]?'Off':'On';pb.className=S.att[i]?'warn':'';pb.disabled=!!S.st});
  $('ir').textContent=`${S.ir} mV, ${S.irl?'LOW (detect)':'high'}`;$('lim').textContent=S.lim?'ACTIVE':'inactive';
  const m=$('msg');if(S.msg&&m.dataset.last!==S.msg){m.dataset.last=S.msg;m.textContent=S.msg;m.className=/^ERR/.test(S.msg)?'er':''}}
 async function poll(){try{S=await(await fetch('/api/state')).json();render()}catch(e){}setTimeout(poll,200)}

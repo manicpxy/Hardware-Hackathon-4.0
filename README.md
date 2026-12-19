@@ -87,7 +87,7 @@ The full method is in [Sheet alignment and measurement](docs/alignment.md).
 
    No extra libraries are needed.
 4. **Connect.** Join the `GlyphC3-Arm` Wi-Fi network (password `glyphc3-1234`) and open `http://192.168.4.1`. To have the board join your own network instead, see [Wi-Fi](docs/firmware.md#wi-fi).
-5. **Power on safely.** The servos are limp at boot. Put the arm in its [home pose](docs/mechanical.md#home-pose) by hand, then press **Power on**.
+5. **Power on safely.** The servos are limp at boot. Put the arm in its [home pose](docs/mechanical.md#home-pose) by hand, then press **Power on**: the servos come up one at a time. See [Safe power-up](docs/firmware.md#safe-power-up).
 6. **Calibrate** each servo from the page, then press **Save to board**. See [Calibration](docs/firmware.md#calibration).
 
 ## System overview

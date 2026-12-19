@@ -24,8 +24,15 @@
   CAL prints the current values as table lines you can paste back into SERVO_TABLE.
   If you edit SERVO_TABLE and upload, the board notices the change and uses the new table.
 
-  SAFE START: servos are limp at boot. Put the arm in the home pose by hand (cranks splayed 45 deg,
-  gripper bar along the beam, rack mid-travel), then send ON (or press Power on in the page).
+  SAFE START: servos are limp at boot (no PWM, pins held low). Put the arm in the home pose by hand
+  (cranks splayed 45 deg, gripper bar along the beam, rack mid-travel), then send ON (or press Power on
+  in the page). ON checks the pose, then powers the servos ONE AT A TIME, START_GAP_MS apart
+  (left crank, right crank, turret, gripper, Z). OFF or STOP during that aborts the rest.
+  ON n / OFF n power a single header for bring-up and testing.
+  OUTPUT RAMP: every pulse change is rate-limited at the PWM output, so no command (raw pulse,
+  calibration edit, end of a raw test) can slam a servo. Idle: SPEED deg/s; IK paths: servo max.
+  DIR and TYPE change a servo's direction/pulses, so they need that servo off; ROLE/DEFAULTS need all off.
+  Power order tip: plug the board in first, then switch on the servo supply.
 
   Wi-Fi: joins STA_SSID; if that fails within 10 s it starts its own hotspot (AP_SSID, 192.168.4.1).
   Type HELP in the Serial Monitor or the page's command box.
@@ -36,6 +43,7 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include <esp_system.h>
 #include <math.h>
 #include "page.h"
 
@@ -56,6 +64,8 @@ const uint8_t PIN[NCH] = {10, 6, 7, 20, 21};   // PCB silkscreen S1..S5 (opposit
 const uint8_t PIN_IR_DO = 5, PIN_IR_AO = 3, PIN_LIMIT = 4, PIN_LED = 1;
 const uint32_t PWM_HZ = 50;                    // both MG995 and MG90S: 20 ms frame
 const uint8_t  PWM_BITS = 14;
+const uint32_t START_GAP_MS = 600;             // ON: pause between powering one servo and the next
+const float    RAMP_MARGIN = 1.25f;            // output ramp = this x the motion speed limit
 
 // ---------------- Roles and servo types ----------------
 enum Role : uint8_t { R_LEFT, R_RIGHT, R_YAW, R_Z, R_GRIP };
@@ -129,6 +139,9 @@ static void defaults() { cfg.ver = CFG_VER; servoDefaults(); geoDefaults(); }
 float   pos[NCH];          // commanded servo angle (deg)
 bool    att[NCH];
 int16_t rawUs[NCH];        // >0: raw pulse override (calibration)
+float   outUs[NCH];        // pulse actually being sent (ramps toward the target)
+uint8_t startQ[NCH], startN = 0, startI = 0;   // ON: servos still to power, one at a time
+uint32_t startAt = 0;
 enum Mode : uint8_t { M_IDLE, M_PATH, M_JOINT };
 Mode  mode = M_IDLE;
 Pose  cur;  bool curOk = false;
@@ -282,14 +295,28 @@ static float pulseUs(uint8_t ch, float a) {
   return constrain(us, 400.0f, 2600.0f);
 }
 static uint32_t usToDuty(float us) { return (uint32_t)(us * ((1 << PWM_BITS) - 1) / (1000000.0f / PWM_HZ) + 0.5f); }
-static void writeCh(uint8_t ch) {
-  if (!att[ch]) return;
-  ledcWrite(PIN[ch], usToDuty(rawUs[ch] > 0 ? rawUs[ch] : pulseUs(ch, pos[ch])));
+static float targetUs(uint8_t ch) { return rawUs[ch] > 0 ? (float)rawUs[ch] : pulseUs(ch, pos[ch]); }
+// Output ramp: the pulse sent to a servo moves toward its target at a limited rate, whatever caused
+// the change. IK paths may use the servo's full speed (+25 %); everything else (joint moves, raw
+// pulses, calibration edits) is held to the SPEED deg/s setting (+25 %).
+static void servicePwm(float dt) {
+  for (uint8_t ch = 0; ch < NCH; ch++) {
+    if (!att[ch]) continue;
+    const Cal &c = cfg.cal[ch];
+    float usPerDeg = fmaxf(fabsf(c.u180 - c.u0) / 180.0f, 5.0f);
+    float dps = (mode == M_PATH ? TYPE_MAXDPS[cfg.type[ch]] : cfg.angSpeed) * RAMP_MARGIN;
+    float step = dps * usPerDeg * dt, t = targetUs(ch), d = t - outUs[ch];
+    float nu = fabsf(d) <= step ? t : outUs[ch] + (d > 0 ? step : -step);
+    if (nu != outUs[ch]) { outUs[ch] = nu; ledcWrite(PIN[ch], usToDuty(nu)); }
+  }
 }
+// Powering a servo: it goes to its commanded angle at its own speed (its real position is unknown),
+// which is why ON checks the pose first and powers the servos one at a time.
 static bool attachCh(uint8_t ch) {
   if (att[ch]) return true;
   if (!ledcAttach(PIN[ch], PWM_HZ, PWM_BITS)) { msg("ERR PWM attach failed on S%u", ch + 1); return false; }
-  att[ch] = true; writeCh(ch); return true;
+  outUs[ch] = targetUs(ch); ledcWrite(PIN[ch], usToDuty(outUs[ch]));
+  att[ch] = true; return true;
 }
 static void detachCh(uint8_t ch) {
   if (!att[ch]) return;
@@ -297,6 +324,8 @@ static void detachCh(uint8_t ch) {
 }
 static bool armOn() { for (uint8_t i = 0; i < NCH; i++) if (!att[i]) return false; return true; }
 static bool anyOn() { for (uint8_t i = 0; i < NCH; i++) if (att[i]) return true; return false; }
+static bool starting() { return startI < startN; }
+static void abortStart() { startN = startI = 0; }
 
 // ---------------- Motion ----------------
 static void stopAll() {
@@ -312,7 +341,13 @@ static float poseDist(const Pose &a, const Pose &b) {
 static Pose lerp(const Pose &a, const Pose &b, float f) {
   return {a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f, a.psi + (b.psi - a.psi) * f, a.grip + (b.grip - a.grip) * f};
 }
-static bool needOn() { if (armOn()) return true; msg("ERR servos are off. Put the arm in the home pose by hand and send ON."); return false; }
+static bool needOn() {
+  if (armOn() && !starting()) return true;
+  if (starting()) msg("ERR still powering up the servos one by one; wait for \"all servos on\"");
+  else if (anyOn()) msg("ERR only some servos are on; IK moves need all five (ON)");
+  else msg("ERR servos are off. Put the arm in the home pose by hand and send ON.");
+  return false;
+}
 
 static bool pathOk(Pose a, const Pose *pts, uint8_t n, bool quiet) {
   float s[5];
@@ -350,7 +385,8 @@ static bool startJoint(const float tgt[NCH]) {
     for (uint8_t i = 0; i < NCH; i++) { pos[i] = jTarget[i] = tgt[i]; rawUs[i] = 0; }
     refreshPose(); msg("OK angles set (servos are off; ON powers them here)"); return true;
   }
-  if (!needOn()) return false;
+  if (starting()) { msg("ERR still powering up the servos one by one"); return false; }
+  // Some or all servos on: powered ones move at SPEED; limp ones only take the new angle.
   float big = 0;
   for (uint8_t i = 0; i < NCH; i++) big = fmaxf(big, fabsf(tgt[i] - pos[i]));
   int steps = max(1, (int)ceilf(big / 0.5f));
@@ -372,20 +408,37 @@ static void sampleIr() {
   irMv = s / 4; irLow = digitalRead(PIN_IR_DO) == LOW;
 }
 
+// ON: power the next servo in the queue once START_GAP_MS has passed since the previous one.
+static void serviceStart(uint32_t now) {
+  if (!starting() || (int32_t)(now - startAt) < 0) return;
+  uint8_t ch = startQ[startI++];
+  rawUs[ch] = 0;
+  if (!attachCh(ch)) { abortStart(); return; }
+  Serial.printf("EVT S%u (%s) on\n", ch + 1, ROLE_NAME[cfg.role[ch]]);
+  startAt = now + START_GAP_MS;
+  if (!starting()) { abortStart(); refreshPose(); msg("OK all servos on"); }
+}
+
+static void stepMotion(uint32_t now, float dt);
 static void serviceMotion() {
   static uint32_t last = 0;
   uint32_t now = millis();
   if (now - last < 20) return;
   float dt = fminf((now - last) / 1000.0f, 0.05f);
   last = now;
-  digitalWrite(PIN_LED, anyOn() && !(mode != M_IDLE && (now / 150) % 2));   // on = powered, blink = moving
+  bool blink = (mode != M_IDLE || starting()) && (now / 150) % 2;
+  digitalWrite(PIN_LED, anyOn() && !blink);                // on = powered, blink = moving / powering up
+  serviceStart(now);
+  stepMotion(now, dt);
+  servicePwm(dt);
+}
 
+static void stepMotion(uint32_t now, float dt) {
   if (mode == M_JOINT) {
     bool done = true;
     for (uint8_t i = 0; i < NCH; i++) {
       float d = jTarget[i] - pos[i], st = jRate[i] * dt;
       if (fabsf(d) <= st) pos[i] = jTarget[i]; else { pos[i] += d > 0 ? st : -st; done = false; }
-      writeCh(i);
     }
     if (done) { mode = M_IDLE; refreshPose(); msg("DONE"); }
     return;
@@ -413,7 +466,7 @@ static void serviceMotion() {
     dT /= worst * 1.05f;
   }
   segT = fminf(1.0f, segT + dT);
-  for (uint8_t r = 0; r < 5; r++) { int c = chOf(r); if (c >= 0) { pos[c] = s[r]; rawUs[c] = 0; writeCh(c); } }
+  for (uint8_t r = 0; r < 5; r++) { int c = chOf(r); if (c >= 0) { pos[c] = s[r]; rawUs[c] = 0; } }
   cur = p; curOk = true;
   if (segT >= 1.0f) {
     segOn = false;
@@ -448,10 +501,10 @@ static void save() {
 
 // ---------------- Reports ----------------
 static void printWhere() {
-  out->printf("Servos %s, mode %s\n", armOn() ? "ON" : anyOn() ? "partly on" : "OFF (limp)", mode == M_IDLE ? "idle" : mode == M_PATH ? "moving (IK)" : "moving (joints)");
+  out->printf("Servos %s, mode %s\n", starting() ? "powering up one by one" : armOn() ? "ON" : anyOn() ? "partly on" : "OFF (limp)", mode == M_IDLE ? "idle" : mode == M_PATH ? "moving (IK)" : "moving (joints)");
   for (uint8_t i = 0; i < NCH; i++)
     out->printf("  S%u IO%-2u %-11s %-5s %6.1f deg %5.0f us %s\n", i + 1, PIN[i], ROLE_NAME[cfg.role[i]], TYPE_NAME[cfg.type[i]], pos[i],
-                rawUs[i] > 0 ? (float)rawUs[i] : pulseUs(i, pos[i]), att[i] ? (rawUs[i] > 0 ? "(raw pulse)" : "") : "(limp)");
+                att[i] ? outUs[i] : targetUs(i), att[i] ? (rawUs[i] > 0 ? "(raw pulse)" : "") : "(limp)");
   if (curOk) out->printf("  probe X %+.2f Y %+.2f Z %+.2f mm  heading %+.1f deg  gripper %.1f mm\n", cur.x, cur.y, cur.z, cur.psi, cur.grip);
   else out->printf("  pose not valid: %s\n", why);
   out->printf("  IR %u mV (%s)  limit %s  speed %.0f mm/s %.0f deg/s\n", irMv, irLow ? "LOW" : "high", limitOn ? "ACTIVE" : "inactive", cfg.linSpeed, cfg.angSpeed);
@@ -476,7 +529,8 @@ static void printGeo() {
 
 static void printHelp() {
   out->print(F(
-    "Power:  ON (servos on at the current angles, 90 after boot)  OFF (all limp)  STOP (hold)\n"
+    "Power:  ON (checks the pose, then powers the servos one at a time)  OFF (all limp)  STOP (hold)\n"
+    "        ON n / OFF n (one header only)   Servo outputs always ramp; nothing jumps\n"
     "Move the probe (mm; heading in deg):\n"
     "  HOME | XY x y | JOG dx dy | Z z | DZ dz | HEAD deg | GRIP mm | MOVE x y z head grip\n"
     "  SQUARE [w h] | CIRCLE [r] | RASTER w h step [cx cy]  (prints PT x y mV ir at each point)\n"
@@ -512,7 +566,7 @@ static bool word(char *&p, char *w, size_t n) {
 static int hdr(char *&p) { float v; if (!num(p, v) || v < 1 || v > NCH || v != floorf(v)) { msg("ERR servo number 1..5 (PCB header S1..S5)"); return -1; } return (int)v - 1; }
 static void calChanged(int ch) {
   const Cal &c = cfg.cal[ch];
-  rawUs[ch] = 0; writeCh(ch);
+  rawUs[ch] = 0;                                     // the output ramps to the new pulse
   msg("OK S%d: 0deg %.0f us, 90deg %.0f us, 180deg %.0f us, dir %+d (SAVE to keep)", ch + 1, c.u0, c.u90, c.u180, c.dir);
 }
 
@@ -524,16 +578,38 @@ static void handle(char *line) {
 
   if (!strcmp(cmd, "HELP") || !strcmp(cmd, "?")) printHelp();
   else if (!strcmp(cmd, "ON")) {
+    if (starting()) { msg("OK already powering up (OFF aborts)"); return; }
     float s[5]; Pose pp; roleAngles(pos, s);
     if (!fk(s, pp)) { msg("ERR the angles to power up at are not a valid pose (%s). Send A 90 90 90 90 90 first.", why); return; }
-    stopAll();
+    char *q = p; float v;
+    if (num(q, v)) {                                   // ON n: just this header
+      int ch = hdr(p); if (ch < 0) return;
+      if (att[ch]) { msg("OK S%d is already on", ch + 1); return; }
+      stopAll(); rawUs[ch] = 0;
+      if (attachCh(ch)) { refreshPose(); msg("OK S%d (%s) on at %.1f deg", ch + 1, ROLE_NAME[cfg.role[ch]], pos[ch]); }
+      return;
+    }
+    stopAll(); abortStart();
     const uint8_t order[5] = {R_LEFT, R_RIGHT, R_YAW, R_GRIP, R_Z};
-    for (uint8_t r : order) { int ch = chOf(r); if (ch >= 0 && !att[ch]) { rawUs[ch] = 0; if (!attachCh(ch)) return; delay(250); } }
-    refreshPose();
-    msg("OK servos on");
+    for (uint8_t r : order) { int ch = chOf(r); if (ch >= 0 && !att[ch]) startQ[startN++] = (uint8_t)ch; }
+    if (!startN) { msg("OK all servos already on"); return; }
+    startAt = millis();
+    msg("OK powering up %u servo%s one at a time, %u ms apart (OFF or STOP aborts)", startN, startN > 1 ? "s" : "", (unsigned)START_GAP_MS);
   }
-  else if (!strcmp(cmd, "OFF")) { stopAll(); for (uint8_t i = 0; i < NCH; i++) { detachCh(i); rawUs[i] = 0; } refreshPose(); msg("OK all servos limp"); }
-  else if (!strcmp(cmd, "STOP")) { stopAll(); refreshPose(); msg("OK stopped"); }
+  else if (!strcmp(cmd, "OFF")) {
+    char *q = p; float v;
+    abortStart(); stopAll();
+    if (num(q, v)) {                                   // OFF n: just this header
+      int ch = hdr(p); if (ch < 0) return;
+      detachCh(ch); rawUs[ch] = 0; refreshPose(); msg("OK S%d limp", ch + 1); return;
+    }
+    for (uint8_t i = 0; i < NCH; i++) { detachCh(i); rawUs[i] = 0; }
+    refreshPose(); msg("OK all servos limp");
+  }
+  else if (!strcmp(cmd, "STOP")) {
+    bool wasStarting = starting(); abortStart(); stopAll(); refreshPose();
+    msg(wasStarting ? "OK stopped; power-up aborted (servos already on stay on; ON continues)" : "OK stopped");
+  }
   else if (!strcmp(cmd, "HOME")) {
     Pose h = {0, 0, 0, 0, gripMax()};
     if (armOn() && curOk && pathOk(cur, &h, 1, true) && movePose(h)) { msg("OK homing"); return; }
@@ -600,9 +676,10 @@ static void handle(char *line) {
   else if (!strcmp(cmd, "PULSE")) {
     int ch = hdr(p); if (ch < 0) return;
     if (!num(p, a) || a < 400 || a > 2600) { msg("ERR usage: PULSE n us (400..2600)"); return; }
-    stopAll(); rawUs[ch] = (int16_t)a;
+    if (starting()) { msg("ERR still powering up the servos one by one"); return; }
+    stopAll(); rawUs[ch] = (int16_t)a;              // a powered servo ramps there at SPEED deg/s
     if (!att[ch] && !attachCh(ch)) { rawUs[ch] = 0; return; }
-    writeCh(ch); curOk = false; snprintf(why, sizeof why, "S%d is on a raw pulse", ch + 1);
+    curOk = false; snprintf(why, sizeof why, "S%d is on a raw pulse", ch + 1);
     msg("OK S%d raw %d us. HOME or any S/A move returns to angle mode.", ch + 1, (int)a);
   }
   else if (!strcmp(cmd, "WHERE") || !strcmp(cmd, "STATUS")) printWhere();
@@ -645,6 +722,7 @@ static void handle(char *line) {
   else if (!strcmp(cmd, "DIR")) {
     int ch = hdr(p); if (ch < 0) return;
     if (!num(p, a)) { msg("ERR usage: DIR n 1|-1"); return; }
+    if (att[ch] || starting()) { msg("ERR send OFF %d first: flipping direction while powered would swing the joint", ch + 1); return; }
     cfg.cal[ch].dir = a < 0 ? -1 : 1; calChanged(ch);
   }
   else if (!strcmp(cmd, "LIMITS")) {
@@ -658,6 +736,7 @@ static void handle(char *line) {
     int ch = hdr(p); if (ch < 0) return; char w[8];
     if (!word(p, w, sizeof w) || (strcmp(w, "MG995") && strcmp(w, "MG90S"))) { msg("ERR usage: TYPE n MG995|MG90S"); return; }
     uint8_t ty = !strcmp(w, "MG90S") ? T_MG90S : T_MG995;
+    if (att[ch] || starting()) { msg("ERR send OFF %d first: new type pulses would move a powered servo", ch + 1); return; }
     cfg.type[ch] = ty; cfg.cal[ch].u0 = TYPE_US[ty][0]; cfg.cal[ch].u90 = TYPE_US[ty][1]; cfg.cal[ch].u180 = TYPE_US[ty][2];
     calChanged(ch);
   }
@@ -716,13 +795,13 @@ static void handleState() {
   add("{\"mode\":%d,\"sv\":[", (int)mode);
   for (uint8_t i = 0; i < NCH; i++) add("%s%.2f", i ? "," : "", pos[i]);
   add("],\"us\":[");
-  for (uint8_t i = 0; i < NCH; i++) add("%s%.0f", i ? "," : "", rawUs[i] > 0 ? (float)rawUs[i] : pulseUs(i, pos[i]));
+  for (uint8_t i = 0; i < NCH; i++) add("%s%.0f", i ? "," : "", att[i] ? outUs[i] : targetUs(i));
   add("],\"att\":[");
   for (uint8_t i = 0; i < NCH; i++) add("%s%d", i ? "," : "", att[i] ? 1 : 0);
   add("],\"raw\":[");
   for (uint8_t i = 0; i < NCH; i++) add("%s%d", i ? "," : "", rawUs[i]);
-  add("],\"ok\":%d,\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"psi\":%.2f,\"grip\":%.2f,\"q\":%u,\"ir\":%u,\"irl\":%d,\"lim\":%d,\"msg\":\"",
-      curOk ? 1 : 0, cur.x, cur.y, cur.z, cur.psi, cur.grip, (unsigned)(qCount + (segOn ? 1 : 0)), irMv, irLow ? 1 : 0, limitOn ? 1 : 0);
+  add("],\"st\":%d,\"ok\":%d,\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"psi\":%.2f,\"grip\":%.2f,\"q\":%u,\"ir\":%u,\"irl\":%d,\"lim\":%d,\"msg\":\"",
+      starting() ? 1 : 0, curOk ? 1 : 0, cur.x, cur.y, cur.z, cur.psi, cur.grip, (unsigned)(qCount + (segOn ? 1 : 0)), irMv, irLow ? 1 : 0, limitOn ? 1 : 0);
   for (const char *s = lastMsg.c_str(); *s && n + 6 < sizeof j; s++) { if (*s == '"' || *s == '\\') j[n++] = '\\'; j[n++] = (*s >= 32) ? *s : ' '; }
   if (n + 3 > sizeof j) n = sizeof j - 3;
   j[n++] = '"'; j[n++] = '}'; j[n] = 0;
@@ -796,13 +875,16 @@ static void serviceSerial() {
 
 // ---------------- Setup / loop ----------------
 void setup() {
-  for (uint8_t i = 0; i < NCH; i++) { pinMode(PIN[i], OUTPUT); digitalWrite(PIN[i], LOW); pos[i] = jTarget[i] = 90; att[i] = false; rawUs[i] = 0; }
+  for (uint8_t i = 0; i < NCH; i++) { pinMode(PIN[i], OUTPUT); digitalWrite(PIN[i], LOW); pos[i] = jTarget[i] = 90; att[i] = false; rawUs[i] = 0; outUs[i] = 0; }
   pinMode(PIN_LED, OUTPUT); digitalWrite(PIN_LED, LOW);
   pinMode(PIN_IR_DO, INPUT_PULLUP); pinMode(PIN_LIMIT, INPUT_PULLUP);
   analogSetPinAttenuation(PIN_IR_AO, ADC_11db);
   Serial.begin(115200); Serial.setTxTimeoutMs(0);
   uint32_t t0 = millis(); while (!Serial && millis() - t0 < 2000) delay(10);
   Serial.println("\n=== Glyph-C3 five-servo arm (IK + Wi-Fi) ===");
+  esp_reset_reason_t rr = esp_reset_reason();
+  if (rr == ESP_RST_BROWNOUT) Serial.println("Last reset: BROWN-OUT. Power the servos from their own 6 V supply, not USB.");
+  else if (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT || rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT) Serial.println("Last reset: crash/watchdog. Servos are limp again.");
   load(); refreshPose();
   if (!H.ok) Serial.println("WARNING: saved geometry has no home pose; send DEFAULTS.");
   Serial.printf("Home: probe %.1f mm ahead of the crank shafts. Servos limp; put the arm in the home pose and send ON.\n", H.py);

@@ -49,21 +49,38 @@ const char *HOSTNAME = "glypharm";      // http://glypharm.local
 - **With `STA_SSID` empty**, the board starts its own hotspot, `GlyphC3-Arm`. Join it and open `http://192.168.4.1`.
 - `WIFI` on the serial console prints the current mode and address.
 
-## First power-on
+## Safe power-up
 
-1. The servos are **limp at boot**, with every target angle at 90°.
+The firmware is built so the arm can't be slammed into its own frame by a command.
+
+| Protection | What it does |
+|---|---|
+| Limp at boot | After every power-on or reset, all five servo pins are held low with no PWM. The pull-downs R2–R6 keep them quiet while the chip boots |
+| Pose check before power | `ON` checks that the angles it will power up at form a valid arm pose. Otherwise it refuses |
+| One servo at a time | `ON` powers the servos one by one, 600 ms apart, in this order: left crank, right crank, turret, gripper, Z rack. This spreads the start-up current and lets you watch each joint settle |
+| Abort any time | `OFF` (or **Limp** on the page) stops the power-up and makes every servo limp. `STOP` stops the sequence and leaves the servos that are already on holding |
+| Single-servo bring-up | `ON n` / `OFF n` power one header. The page has an **On/Off** button per servo |
+| Output ramp | Every change of pulse is rate-limited at the PWM output: raw pulses, calibration edits, returning from a raw test. Nothing jumps; the servo glides at the `SPEED` deg/s setting. IK paths can use the servo's full speed |
+| Path pre-check | Every IK move is checked in ≤ 1 mm steps against the [motion limits](mechanical.md#motion-limits) before anything moves |
+| Locked settings | `DIR` and `TYPE` need that servo off; `ROLE` and `DEFAULTS` need all servos off. None of them can run during a power-up |
+| Brown-out report | If the board resets from a brown-out, the boot message says so and the servos stay limp |
+
+### Bring-up order
+
+1. Plug in the Glyph-C3 (USB-C) first, then switch on the 6 V servo supply.
 2. Move the arm to the [home pose](mechanical.md#home-pose) by hand.
-3. Press **Power on** on the page, or send `ON`. The servos start one at a time, 250 ms apart, in this order: left, right, yaw, gripper, Z.
-4. Try small moves first. Start with `SPEED 10` and heading 0, then `JOG 5 0` and `JOG 0 5`.
+3. First time on a new build: power one servo at a time with `ON 1` … `ON 5` (or the per-servo **On** buttons), checking each joint.
+4. After that, press **Power on** on the page, or send `ON`, and watch the five servos come up in turn.
+5. Start with small moves: `SPEED 10`, heading 0, then `JOG 5 0` and `JOG 0 5`.
 
-`OFF` makes every servo limp, and `STOP` holds the current position. While the servos are off, `S`, `A` and `HOME` only set the angles that `ON` will power up at.
+While the servos are off, `S`, `A` and `HOME` only set the angles that `ON` will power up at.
 
 ## The control page
 
 | Area | What it does |
 |---|---|
 | Top view | Live drawing of the cranks, links, turret, jaws and probe. Click a point to move the probe there |
-| Power | Power on, Limp (OFF) and Stop |
+| Power | Power on (one servo at a time), Limp (OFF) and Stop; per-servo On/Off buttons in the servo table |
 | Move | Home, XY / jog, Z ±, heading and gripper sliders, Square and Circle demos |
 | Servos | Per-servo angle, pulse and a "Set °" box |
 | Calibration | One row per servo: role, type, µs at 0/90/180, nudge, direction, limits, raw µs test. Buttons: **Save to board**, **Show code lines**, **Load SERVO_TABLE + CAD geometry** |
@@ -94,9 +111,11 @@ Commands work from the Serial Monitor and from the page's console. They aren't c
 
 | Command | Effect |
 |---|---|
-| `ON` | Power the servos at their current target angles |
-| `OFF` | All servos limp |
-| `STOP` | Stop the current motion and hold position |
+| `ON` | Check the pose, then power the servos one at a time, 600 ms apart |
+| `ON n` | Power only header n |
+| `OFF` | All servos limp; also aborts a power-up in progress |
+| `OFF n` | Only header n limp |
+| `STOP` | Stop the current motion (or power-up) and hold position |
 | `WHERE` | Servo angles and pulses, probe pose, IR, limit switch, speed |
 | `IR` | IR reading (mV and digital) and limit-switch state |
 | `WIFI` | Wi-Fi mode and address |
@@ -140,7 +159,7 @@ Copy these lines into a spreadsheet or script to find the sheet edges. The IR re
 |---|---|
 | `S n deg` | Move one servo (joint move, checked against the linkage) |
 | `A a1 a2 a3 a4 a5` | Move all five (joint move) |
-| `PULSE n us` | Send a raw pulse (400–2600 µs) to find the end stops. Any `S`, `A` or `HOME` returns to angle mode |
+| `PULSE n us` | Send a raw pulse (400–2600 µs) to find the end stops. A powered servo ramps there at `SPEED` deg/s. Any `S`, `A` or `HOME` ramps it back to angle mode |
 
 ### Stored points
 
@@ -181,7 +200,7 @@ PWM runs at 50 Hz with 14-bit resolution for both servo types.
 2. **Find the end stops:** send `PULSE n us` and raise or lower `us` until the servo just stops at each end. Back off a little.
 3. **Centre it:** send `S n 90`, then nudge until the joint is exactly at its home position. Use `NUDGE n ±us` (moves all three points) or `CENTER n us` (sets the 90° pulse and shifts the others with it).
 4. **Set the ends** for 0° and 180°: `P0 n us`, `P180 n us`, or all three at once with `PULSES n us0 us90 us180`.
-5. **Set the direction:** `DIR n -1` mirrors the servo so the joint turns the same way as the model.
+5. **Set the direction:** with that servo off (`OFF n`), `DIR n -1` mirrors it so the joint turns the same way as the model. Then `ON n`.
 6. **Set the limits:** `LIMITS n lo hi`.
 7. **Save:** `SAVE` writes everything to flash.
 8. **Copy it into the code:** `CAL` (or **Show code lines** on the page) prints the current values as `SERVO_TABLE` lines, ready to paste back into the sketch.
@@ -195,9 +214,9 @@ The same controls are in the page's calibration table.
 | `PULSES n us0 us90 us180` | Set all three |
 | `NUDGE n ±us` | Shift all three points |
 | `CENTER n us` | Set the 90° pulse and shift the others by the same amount |
-| `DIR n 1\|-1` | Normal or mirrored |
+| `DIR n 1\|-1` | Normal or mirrored (servo n must be off) |
 | `LIMITS n lo hi` | Soft end stops (°) |
-| `TYPE n MG995\|MG90S` | Change the servo type and load that type's default pulses |
+| `TYPE n MG995\|MG90S` | Change the servo type and load that type's default pulses (servo n must be off) |
 | `ROLE n LEFT\|RIGHT\|YAW\|Z\|GRIP` | Give header n a role. It swaps with the header that had that role. Servos must be OFF |
 | `SAVE` | Save calibration, geometry and speed to flash |
 | `DEFAULTS` | Reload `SERVO_TABLE` and the CAD geometry. Servos must be OFF |
