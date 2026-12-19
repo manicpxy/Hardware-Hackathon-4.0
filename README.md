@@ -1,5 +1,7 @@
 # Crank Arm Aligner
 
+![Crank Arm Aligner prototype: five-bar crank linkage on two MG995 servos, with the turret, gripper beam and C-jaws](images/arm-prototype.webp)
+
 A crank-based arm and sensing system that finds misaligned sheets (like the ones used in CNC machining and laser cutting) and automatically moves them back into place with a gripper.
 
 The arm is a five-bar crank linkage driven by two servos. A turret on its tip carries a self-centring gripper and a vertical Z rack, with an IR sensor at the bottom of the rack. Everything runs from a **PCBCupid Glyph-C3 (ESP32-C3)** on a custom carrier PCB, and you control it from a browser over Wi-Fi.
